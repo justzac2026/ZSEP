@@ -9,7 +9,7 @@ ZSEP (Zac's Sandboxed Enviroment Program) is a simple program built on podman to
 ## 3. Installation
 Run the command below:
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/justzac2026/ZSEP/main/install.sh" | bash
+curl -fsSL "https://raw.githubusercontent.com/justzac2026/ZSEP/master/install.sh" | bash
 ```
 Make sure you have installed Rust, and podman to complete the installation.
 ## 4. Usage
