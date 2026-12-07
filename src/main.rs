@@ -1,0 +1,264 @@
+use dialoguer::{
+    theme::ColorfulTheme,
+    Confirm,Input,Select
+};
+use rustyline::{
+    error::ReadlineError,
+    DefaultEditor
+};
+use clap::{
+    Parser,
+    Subcommand
+};
+use std::{
+    error::Error,
+    process::{
+        self,
+        Command
+    },
+    fs,
+    path::PathBuf
+};
+#[derive(Parser)]
+#[command(name="zsep",version,about="Zac's Sandbox Enviroment Program")]
+struct Cli{
+    #[command(subcommand)]
+    command:Cmd
+}
+#[derive(Subcommand)]
+enum Cmd{
+    Make,
+    Start{name:String},
+    Remove{
+        name:String,
+        #[arg(short,long)]
+        yes:bool
+    }
+}
+fn parse_size(input:&str)->Result<u64,String>{
+    let text=input.trim().to_ascii_uppercase();
+    let split=text.find(|c:char|!c.is_ascii_digit()).unwrap_or(text.len());
+    let (number,unit)=text.split_at(split);
+    let number:u64=number.parse().map_err(|_|"Start with a whole number, like 1G".to_string())?;
+    let multiplier:u64=match unit.trim(){
+        ""|"B"=>1,
+        "K"|"KB"=>1024,
+        "M"|"MB"=>1024*1024,
+        "G"|"GB"=>1024*1024*1024,
+        other=>return Err(format!("Unknown unit '{other}', please use B,KB,MB, or GB"))
+    };
+    let bytes=number.checked_mul(multiplier).ok_or_else(||"that number is too large".to_string())?;
+    Ok(bytes)
+}
+fn exists(full:&str)->bool{
+    podman().and_then(|mut c|Ok(c.args(["container","exists",full]).status()?.success())).unwrap_or(false)
+}
+fn zsep_dir()->Result<PathBuf,Box<dyn Error>>{
+    Ok(dirs::home_dir().ok_or("Could not find your home folder")?.join(".zsep"))
+}
+fn recipe_path(name:&str)->Result<PathBuf,Box<dyn Error>>{
+    Ok(zsep_dir()?.join("configs").join(name))
+}
+fn valid_name(name:&str)->bool{
+    name.chars().next().map_or(false,|c|c.is_ascii_alphanumeric())&&name.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'_'|'.'|'-'))
+}
+fn expand_tilde(p:&str)->PathBuf{
+    let p=p.trim();
+    if p=="~"{
+        return dirs::home_dir().unwrap_or_else(||PathBuf::from(p))
+    }
+    if let Some(rest)=p.strip_prefix("~/"){
+        if let Some(home)=dirs::home_dir(){
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(p)
+}
+fn console(name:&str)->Result<(),Box<dyn Error>>{
+    println!("Welcome to ZSEP console! type '/help' for help.");
+    let mut rl=DefaultEditor::new()?;
+    let mut cwd=String::from("/work");
+    loop{
+        let line=match rl.readline(&format!("zsep {cwd} > ")){
+            Ok(l)=>l,
+            Err(ReadlineError::Interrupted)=>continue,
+            Err(ReadlineError::Eof)=>break,
+            Err(e)=>return Err(e.into())
+        };
+        let line=line.trim();
+        if line.is_empty(){
+            continue;
+        }
+        let _=rl.add_history_entry(line);
+        let Some(parts)=shlex::split(line)else{
+            eprintln!("Unbalanced quote");
+            continue;
+        };
+        let words:Vec<&str>=parts.iter().map(String::as_str).collect();
+        match words.as_slice(){
+            ["/cd",..] if words.len()<=2=>{
+                let target=if let [_,t]=words.as_slice(){t}else{"/"};
+                let quoted=shlex::try_quote(target)?;
+                let out=podman()?.args(["exec","-w",&cwd,name,"sh","-c",&format!("cd {quoted} && pwd")]).output()?;
+                if out.status.success(){
+                    cwd=String::from_utf8_lossy(&out.stdout).trim().to_string();
+                }else{
+                    eprintln!("{}",String::from_utf8_lossy(&out.stderr).trim());
+                }
+            }
+            ["/clear"]=>{
+                print!("\x1B[2J\x1B[3J\x1B[H");
+                std::io::Write::flush(&mut std::io::stdout())?;
+            },
+            ["/diff"]=>{
+                podman()?.args(["diff",name]).status()?;
+            },
+            ["/exit"]=>break,
+            ["/help"]=>println!(
+                "/cd <path> - Change directory.\n\
+                /clear - Clears the terminal.\n\
+                /diff - Lists changed files.\n\
+                /exit - Exits the console.\n\
+                /help - Prints commands and what they do.\n\
+                /logs - Shows sandbox logs.\n\
+                /stats - Shows sandbox statistics."
+            ),
+            ["/logs"]=>{
+                    podman()?.args(["logs",name]).status()?;
+            },
+            ["/stats"]=>{
+                podman()?.args(["stats","--no-stream",name]).status()?;
+            },
+            _=>{
+                podman()?.args(["exec","-it","-w",&cwd,name,"sh","-c",line]).status()?;
+            }
+        }
+    }
+    podman()?.args(["stop","-t","0",&name]).status()?;
+    Ok(())
+}
+fn podman()->Result<Command,Box<dyn Error>>{
+    let root=zsep_dir()?.join("storage");
+    fs::create_dir_all(&root)?;
+    let mut cmd=Command::new("podman");
+    cmd.arg("--root").arg(root);
+    Ok(cmd)
+}
+fn main()->Result<(),Box<dyn Error>>{
+    match Cli::parse().command{
+        Cmd::Make=>make(),
+        Cmd::Start{name}=>start(&name),
+        Cmd::Remove{name,yes}=>remove(&name,yes)
+    }
+}
+fn make()->Result<(),Box<dyn Error>>{
+    let theme=ColorfulTheme::default();
+    let alias:String=Input::with_theme(&theme).with_prompt("Sandbox name").default(process::id().to_string()).validate_with(|s:&String|{
+        let s=s.trim();
+        if !valid_name(s){
+            return Err("Use letters, numbers, _, ., -, and start with a letter or number.".to_string());
+        }
+        let saved=zsep_dir().map(|d|d.join(s).exists()).unwrap_or(false);
+        if exists(&format!("zsep-{s}"))||saved{
+            return Err("That name is already taken".to_string());
+        }
+        Ok(())
+    }).interact_text()?;
+    let mount=Input::with_theme(&theme).with_prompt("Mount path").default(std::env::current_dir()?.display().to_string()).validate_with(|s:&String|if expand_tilde(s).is_dir(){Ok(())}else{Err("Not a folder".to_string())}).interact_text()?;
+    let mount=fs::canonicalize(expand_tilde(&mount))?;
+    let memlimit=Input::with_theme(&theme).with_prompt("Memory limit").default("1GB".to_string()).validate_with(|s:&String|parse_size(s).map(|_|())).interact_text()?;
+    let membytes=parse_size(&memlimit)?;
+    let swapmemlimit=Input::with_theme(&theme).with_prompt("Swap memory limit").default(memlimit.clone()).validate_with(|s:&String|match parse_size(s){Ok(n) if n>=membytes=>Ok(()),Ok(_)=>Err("Must be atleast the memory limit".to_string()),Err(e)=>Err(e)}).interact_text()?;
+    let swapmembytes=parse_size(&swapmemlimit)?;
+    let pidslimit=Input::with_theme(&theme).with_prompt("Process limits").default("-1".to_string()).interact_text()?;
+    let corelimit=std::thread::available_parallelism()?.get();
+    let cores=Input::with_theme(&theme).with_prompt("CPU cores").default(corelimit.to_string()).validate_with(|s:&String|match s.trim().parse::<usize>(){Ok(n) if (1..=corelimit).contains(&n)=>Ok(()),_=>Err(format!("Enter a whole number from 1 to {corelimit}"))}).interact_text()?;
+    let network=Confirm::with_theme(&theme).with_prompt("Allow network access?").default(true).interact()?;
+    let distros=["Alpine","AlmaLinux","Amazon Linux","Arch Linux","BusyBox","Debian","Fedora","Oracle Linux","Photon OS","Rocky Linux","Ubuntu"];
+    let distro=Select::with_theme(&theme).with_prompt("Linux Distribution").items(&distros).default(0).interact()?;
+    let img=match distros[distro]{
+        "Alpine"=>"alpine:latest",
+        "AlmaLinux"=>"almalinux:latest",
+        "Amazon Linux"=>"amazonlinux:latest",
+        "Arch Linux"=>"archlinux:latest",
+        "BusyBox"=>"busybox:latest",
+        "Debian"=>"debian:stable",
+        "Fedora"=>"fedora:latest",
+        "Oracle Linux"=>"oraclelinux:latest",
+        "Photon OS"=>"photon:latest",
+        "Rocky Linux"=>"rockylinux:latest",
+        "Ubuntu"=>"ubuntu:latest",
+        _=>unreachable!("Menu items must have a value for img match arm... stupid developer")
+    };
+    let alias=alias.trim().to_string();
+    let name=format!("zsep-{alias}");
+    let mount=format!("{}:/work:O",mount.display());
+    let fmtmb=format!("{membytes}b");
+    let fmtsmb=format!("{swapmembytes}b");
+    let image=format!("docker.io/library/{img}");
+    let mut args:Vec<&str>=vec![
+        "run","-d","--name",&name,
+        "--memory",&fmtmb,
+        "--memory-swap",&fmtsmb,
+        "--pids-limit",pidslimit.trim(),
+        "--cpus",cores.trim(),
+        "-v",&mount,
+        "-w","/work"
+    ];
+    if !network{
+        args.extend(["--network","none"]);
+    }
+    args.extend([image.as_str(),"sleep","infinity"]);
+    let ok=podman()?.args(&args).status()?.success();
+    if !ok{
+        return Err("Could not start the sandbox".into());
+    }
+    let path=recipe_path(&alias)?;
+    fs::create_dir_all(path.parent().ok_or("Bad path")?)?;
+    fs::write(&path,args.join("\n"))?;
+    Ok(())
+}
+fn start(name:&str)->Result<(),Box<dyn Error>>{
+    if !valid_name(name){
+        return Err("Invalid sandbox name".into());
+    }
+    let full=format!("zsep-{name}");
+    if exists(&full){
+        if !podman()?.args(["start",&full]).status()?.success(){
+            return Err("Could not start the sandbox".into());
+        }
+    }
+    else if recipe_path(name)?.exists(){
+        println!("Container is gone, rebuilding a fresh sandbox from the saved config...");
+        let text=fs::read_to_string(recipe_path(name)?)?;
+        if !podman()?.args(text.lines()).status()?.success(){
+            return Err("Could not start the sandbox".into());
+        }
+    }
+    else{
+        return Err(format!("No sandbox named '{name}'. Make one with 'zsep make'").into());
+    }
+    console(&full)
+}
+fn remove(alias:&str,yes:bool)->Result<(),Box<dyn Error>>{
+    if !valid_name(alias){
+        return Err("Invalid sandbox name".into());
+    }
+    let full=format!("zsep-{alias}");
+    let dir=zsep_dir()?.join(alias);
+    if !exists(&full)&&!dir.exists(){
+        return Err("No sandbox named '{alias}'".into());
+    }
+    if !yes&&!Confirm::with_theme(&ColorfulTheme::default()).with_prompt(format!("Delete sandbox '{alias}' and its saved configuration?")).default(false).interact()?{
+        println!("Cancelled.");
+        return Ok(());
+    }
+    if exists(&full){
+        podman()?.args(["rm","-f",&full]).status()?;
+    }
+    if dir.exists(){
+        fs::remove_dir_all(&dir)?;
+    }
+    println!("Removed '{alias}'.");
+    Ok(())
+}
