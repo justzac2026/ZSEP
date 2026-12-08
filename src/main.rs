@@ -14,10 +14,15 @@ use std::{
     error::Error,
     process::{
         self,
-        Command
+        Command,
+        Stdio
     },
     fs,
-    path::PathBuf
+    path::PathBuf,
+    io::{
+        self,
+        Read
+    }
 };
 #[derive(Parser)]
 #[command(name="zsep",version,about="Zac's Sandbox Enviroment Program")]
@@ -33,21 +38,30 @@ enum Cmd{
         name:String,
         #[arg(short,long)]
         yes:bool
+    },
+    Export{
+        name:String,
+        #[arg(short,long)]
+        output:Option<PathBuf>
+    },
+    Import{
+        file:PathBuf,
+        name:String
     }
 }
 fn parse_size(input:&str)->Result<u64,String>{
     let text=input.trim().to_ascii_uppercase();
     let split=text.find(|c:char|!c.is_ascii_digit()).unwrap_or(text.len());
     let (number,unit)=text.split_at(split);
-    let number:u64=number.parse().map_err(|_|"Start with a whole number, like 1G".to_string())?;
+    let number:u64=number.parse().map_err(|_|"Start with a whole number, like 1G.".to_string())?;
     let multiplier:u64=match unit.trim(){
         ""|"B"=>1,
         "K"|"KB"=>1024,
         "M"|"MB"=>1024*1024,
         "G"|"GB"=>1024*1024*1024,
-        other=>return Err(format!("Unknown unit '{other}', please use B,KB,MB, or GB"))
+        other=>return Err(format!("Unknown unit '{other}', please use B,KB,MB, or GB."))
     };
-    let bytes=number.checked_mul(multiplier).ok_or_else(||"that number is too large".to_string())?;
+    let bytes=number.checked_mul(multiplier).ok_or_else(||"That number is too large.".to_string())?;
     Ok(bytes)
 }
 fn exists(full:&str)->bool{
@@ -57,6 +71,9 @@ fn zsep_dir()->Result<PathBuf,Box<dyn Error>>{
     Ok(dirs::home_dir().ok_or("Could not find your home folder")?.join(".zsep"))
 }
 fn recipe_path(name:&str)->Result<PathBuf,Box<dyn Error>>{
+    Ok(zsep_dir()?.join("configs").join(name).join("recipe"))
+}
+fn config_path(name:&str)->Result<PathBuf,Box<dyn Error>>{
     Ok(zsep_dir()?.join("configs").join(name))
 }
 fn valid_name(name:&str)->bool{
@@ -148,7 +165,9 @@ fn main()->Result<(),Box<dyn Error>>{
     match Cli::parse().command{
         Cmd::Make=>make(),
         Cmd::Start{name}=>start(&name),
-        Cmd::Remove{name,yes}=>remove(&name,yes)
+        Cmd::Remove{name,yes}=>remove(&name,yes),
+        Cmd::Export{name,output}=>export(&name,output),
+        Cmd::Import{file,name}=>import(file,&name)
     }
 }
 fn make()->Result<(),Box<dyn Error>>{
@@ -160,7 +179,7 @@ fn make()->Result<(),Box<dyn Error>>{
         }
         let saved=zsep_dir().map(|d|d.join(s).exists()).unwrap_or(false);
         if exists(&format!("zsep-{s}"))||saved{
-            return Err("That name is already taken".to_string());
+            return Err("That name is already taken.".to_string());
         }
         Ok(())
     }).interact_text()?;
@@ -214,13 +233,14 @@ fn make()->Result<(),Box<dyn Error>>{
         return Err("Could not start the sandbox".into());
     }
     let path=recipe_path(&alias)?;
-    fs::create_dir_all(path.parent().ok_or("Bad path")?)?;
+    fs::create_dir_all(path.parent().ok_or("Bad path.")?)?;
     fs::write(&path,args.join("\n"))?;
+    println!("Made sandbox!");
     Ok(())
 }
 fn start(name:&str)->Result<(),Box<dyn Error>>{
     if !valid_name(name){
-        return Err("Invalid sandbox name".into());
+        return Err("Invalid sandbox name.".into());
     }
     let full=format!("zsep-{name}");
     if exists(&full){
@@ -242,10 +262,10 @@ fn start(name:&str)->Result<(),Box<dyn Error>>{
 }
 fn remove(alias:&str,yes:bool)->Result<(),Box<dyn Error>>{
     if !valid_name(alias){
-        return Err("Invalid sandbox name".into());
+        return Err("Invalid sandbox name.".into());
     }
     let full=format!("zsep-{alias}");
-    let dir=zsep_dir()?.join(alias);
+    let dir=config_path(&alias)?;
     if !exists(&full)&&!dir.exists(){
         return Err("No sandbox named '{alias}'".into());
     }
@@ -260,5 +280,117 @@ fn remove(alias:&str,yes:bool)->Result<(),Box<dyn Error>>{
         fs::remove_dir_all(&dir)?;
     }
     println!("Removed '{alias}'.");
+    Ok(())
+}
+fn export(alias:&str,output:Option<PathBuf>)->Result<(),Box<dyn Error>>{
+    if !valid_name(alias){
+        return Err("Invalid sandbox name.".into());
+    }
+    let full=format!("zsep-{alias}");
+    let dir=config_path(&alias)?;
+    if !exists(&full)&&!dir.exists(){
+        return Err("No sandbox named '{alias}'".into());
+    }
+    let recipe=fs::read_to_string(recipe_path(alias)?).map_err(|_|"This sandbox has no saved recipe, so it can't be exported.")?;
+    let out_path=output.unwrap_or_else(||PathBuf::from(format!("{alias}.tar.zst")));
+    if out_path.exists(){
+        return Err(format!("'{}' already exists.",out_path.display()).into())
+    }
+    let tag=format!("zsep-export-{alias}:latest");
+    let tmp=PathBuf::from(format!("{}.tmp",out_path.display()));
+    if !podman()?.args(["commit","--quiet",&full,&tag]).status()?.success(){
+        return Err("Podman commit failed.".into());
+    }
+    let result=(||->Result<(),Box<dyn Error>>{
+        let tmp_str=tmp.to_string_lossy().to_string();
+        if !podman()?.args(["save","--output",&tmp_str,&tag]).status()?.success(){
+            return Err("Podman save failed.".into());
+        }
+        let file=fs::File::create(&out_path)?;
+        let mut enc=zstd::stream::write::Encoder::new(file,19)?;
+        enc.multithread(std::thread::available_parallelism()?.get() as u32)?;
+        let mut ar=tar::Builder::new(enc);
+        ar.append_data(&mut tar::Header::new_gnu(),"recipe",recipe.as_bytes())?;
+        ar.append_path_with_name(&tmp,"image.tar")?;
+        ar.into_inner()?.finish()?;
+        Ok(())
+    })();
+    let _=fs::remove_file(&tmp);
+    let _=podman()?.args(["rmi","-f",&tag]).status();
+    if let Err(e)=result{
+        let _=fs::remove_file(&out_path);
+        return Err(format!("Export failed: {e}").into());
+    }
+    println!("Saved successfully!");
+    Ok(())
+}
+fn import(file:PathBuf,alias:&str)->Result<(),Box<dyn Error>>{
+    if !valid_name(alias){
+        return Err("Invalid sandbox name.".into());
+    }
+    if !file.is_file(){
+        return Err(format!("'{}' is not a file.",file.display()).into());
+    }
+    if exists(&format!("zsep-{alias}"))|config_path(&alias)?.exists(){
+        return Err("That name is already taken.".into());
+    }
+    let mount=Input::with_theme(&ColorfulTheme::default()).with_prompt("Mount path").default(std::env::current_dir()?.display().to_string()).validate_with(|s:&String|if expand_tilde(s).is_dir(){Ok(())}else{Err("Not a folder".to_string())}).interact_text()?;
+    let mount=fs::canonicalize(expand_tilde(&mount))?;
+    let name=format!("zsep-{alias}");
+    let mount=format!("{}:/work:O",mount.display());
+    let dec=zstd::stream::Decoder::new(fs::File::open(&file)?)?;
+    let mut ar=tar::Archive::new(dec);
+    let mut args:Vec<String>=Vec::new();
+    for entry in ar.entries()?{
+        let mut entry=entry?;
+        let path=entry.path()?.to_string_lossy().to_string();
+        match path.as_str(){
+            "recipe"=>{
+                let mut text=String::new();
+                entry.read_to_string(&mut text)?;
+                args=text.lines().map(String::from).collect();
+            }
+            "image.tar"=>{
+                let n=args.len();
+                if n<3{
+                    return Err("Archive has a missing or unreadable recipe".into());
+                }
+                let mut load=podman()?.args(["load","-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+                {
+                    let mut stdin=load.stdin.take().ok_or("No STDIN for Podman load")?;
+                    io::copy(&mut entry,&mut stdin)?;
+                }
+                let out=load.wait_with_output()?;
+                if !out.status.success(){
+                    return Err("Podman load failed".into());
+                }
+                let image=String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if image.is_empty(){
+                    return Err("Podman load did not report an image name.".into());
+                }
+                args[n-3]=image;
+                for i in 0..n-1{
+                    if args[i]=="name"{
+                        args[i+1]=name.clone();
+                    }
+                    else if args[i]=="-v"{
+                        args[i+1]=mount.clone();
+                    }
+                }
+                break;
+            }
+            _=>{}
+        }
+    }
+    if args.is_empty(){
+        return Err("Archive has no image in it.".into());
+    }
+    if !podman()?.args(&args).status()?.success(){
+        return Err("Could not start the sandbox".into());
+    }
+    let path=recipe_path(alias)?;
+    fs::create_dir_all(path.parent().ok_or("Bad path.")?)?;
+    fs::write(&path,args.join("\n"))?;
+    println!("Imported succesfully.");
     Ok(())
 }

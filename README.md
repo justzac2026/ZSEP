@@ -4,7 +4,7 @@ ZSEP (Zac's Sandboxed Enviroment Program) is a simple program built on podman to
 ## 2. System Requirements
 - **OS**: Linux or WSL2
 - **Memory**: 100MB or above
-- **Storage**: 500MB or above (plus images)
+- **Storage**: 1GB or above (plus images)
 - **Internet**: Required for setup and making of sandbox only
 ## 3. Installation
 Run the command below:
