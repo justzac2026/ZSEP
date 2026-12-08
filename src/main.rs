@@ -91,10 +91,10 @@ fn expand_tilde(p:&str)->PathBuf{
     }
     PathBuf::from(p)
 }
-fn console(name:&str)->Result<(),Box<dyn Error>>{
+fn console(name:&str,start:&str)->Result<(),Box<dyn Error>>{
     println!("Welcome to ZSEP console! type '/help' for help.");
     let mut rl=DefaultEditor::new()?;
-    let mut cwd=String::from("/work");
+    let mut cwd=start.to_string();
     loop{
         let line=match rl.readline(&format!("zsep {cwd} > ")){
             Ok(l)=>l,
@@ -114,7 +114,7 @@ fn console(name:&str)->Result<(),Box<dyn Error>>{
         let words:Vec<&str>=parts.iter().map(String::as_str).collect();
         match words.as_slice(){
             ["/cd",..] if words.len()<=2=>{
-                let target=if let [_,t]=words.as_slice(){t}else{"/"};
+                let target:&str=if let [_,t]=words.as_slice(){t}else{"/"};
                 let quoted=shlex::try_quote(target)?;
                 let out=podman()?.args(["exec","-w",&cwd,name,"sh","-c",&format!("cd {quoted} && pwd")]).output()?;
                 if out.status.success(){
@@ -177,14 +177,19 @@ fn make()->Result<(),Box<dyn Error>>{
         if !valid_name(s){
             return Err("Use letters, numbers, _, ., -, and start with a letter or number.".to_string());
         }
-        let saved=zsep_dir().map(|d|d.join(s).exists()).unwrap_or(false);
+        let saved=config_path(s).map(|d|d.join(s).exists()).unwrap_or(false);
         if exists(&format!("zsep-{s}"))||saved{
             return Err("That name is already taken.".to_string());
         }
         Ok(())
     }).interact_text()?;
-    let mount=Input::with_theme(&theme).with_prompt("Mount path").default(std::env::current_dir()?.display().to_string()).validate_with(|s:&String|if expand_tilde(s).is_dir(){Ok(())}else{Err("Not a folder".to_string())}).interact_text()?;
-    let mount=fs::canonicalize(expand_tilde(&mount))?;
+    let mode=Confirm::with_theme(&theme).with_prompt("Enable mounting?").default(false).interact()?;
+    let mount:Option<String>=if mode{
+        let m=Input::with_theme(&theme).with_prompt("Mount path").default(std::env::current_dir()?.display().to_string()).validate_with(|s:&String|if expand_tilde(s).is_dir(){Ok(())}else{Err("Not a folder".to_string())}).interact_text()?;
+        Some(format!("{}:/work:O",fs::canonicalize(expand_tilde(&m))?.display()))
+    }else{
+        None
+    };
     let memlimit=Input::with_theme(&theme).with_prompt("Memory limit").default("1GB".to_string()).validate_with(|s:&String|parse_size(s).map(|_|())).interact_text()?;
     let membytes=parse_size(&memlimit)?;
     let swapmemlimit=Input::with_theme(&theme).with_prompt("Swap memory limit").default(memlimit.clone()).validate_with(|s:&String|match parse_size(s){Ok(n) if n>=membytes=>Ok(()),Ok(_)=>Err("Must be atleast the memory limit".to_string()),Err(e)=>Err(e)}).interact_text()?;
@@ -211,7 +216,6 @@ fn make()->Result<(),Box<dyn Error>>{
     };
     let alias=alias.trim().to_string();
     let name=format!("zsep-{alias}");
-    let mount=format!("{}:/work:O",mount.display());
     let fmtmb=format!("{membytes}b");
     let fmtsmb=format!("{swapmembytes}b");
     let image=format!("docker.io/library/{img}");
@@ -221,9 +225,10 @@ fn make()->Result<(),Box<dyn Error>>{
         "--memory-swap",&fmtsmb,
         "--pids-limit",pidslimit.trim(),
         "--cpus",cores.trim(),
-        "-v",&mount,
-        "-w","/work"
     ];
+    if let Some(m)=&mount{
+        args.extend(["-v",m.as_str(),"-w","/work"]);
+    }
     if !network{
         args.extend(["--network","none"]);
     }
@@ -258,7 +263,10 @@ fn start(name:&str)->Result<(),Box<dyn Error>>{
     else{
         return Err(format!("No sandbox named '{name}'. Make one with 'zsep make'").into());
     }
-    console(&full)
+    let text=fs::read_to_string(recipe_path(name)?).unwrap_or_default();
+    let lines:Vec<&str>=text.lines().collect();
+    let start=lines.iter().position(|l|*l=="-w").and_then(|i|lines.get(i+1)).map(|s|s.to_string()).unwrap_or_else(||"/".to_string());
+    console(&full,&start)
 }
 fn remove(alias:&str,yes:bool)->Result<(),Box<dyn Error>>{
     if !valid_name(alias){
@@ -267,7 +275,7 @@ fn remove(alias:&str,yes:bool)->Result<(),Box<dyn Error>>{
     let full=format!("zsep-{alias}");
     let dir=config_path(&alias)?;
     if !exists(&full)&&!dir.exists(){
-        return Err("No sandbox named '{alias}'".into());
+        return Err(format!("No sandbox named '{alias}'").into());
     }
     if !yes&&!Confirm::with_theme(&ColorfulTheme::default()).with_prompt(format!("Delete sandbox '{alias}' and its saved configuration?")).default(false).interact()?{
         println!("Cancelled.");
@@ -289,7 +297,7 @@ fn export(alias:&str,output:Option<PathBuf>)->Result<(),Box<dyn Error>>{
     let full=format!("zsep-{alias}");
     let dir=config_path(&alias)?;
     if !exists(&full)&&!dir.exists(){
-        return Err("No sandbox named '{alias}'".into());
+        return Err(format!("No sandbox named '{alias}'").into());
     }
     let recipe=fs::read_to_string(recipe_path(alias)?).map_err(|_|"This sandbox has no saved recipe, so it can't be exported.")?;
     let out_path=output.unwrap_or_else(||PathBuf::from(format!("{alias}.tar.zst")));
@@ -310,7 +318,11 @@ fn export(alias:&str,output:Option<PathBuf>)->Result<(),Box<dyn Error>>{
         let mut enc=zstd::stream::write::Encoder::new(file,19)?;
         enc.multithread(std::thread::available_parallelism()?.get() as u32)?;
         let mut ar=tar::Builder::new(enc);
-        ar.append_data(&mut tar::Header::new_gnu(),"recipe",recipe.as_bytes())?;
+        let mut header=tar::Header::new_gnu();
+        header.set_size(recipe.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        ar.append_data(&mut header,"recipe",recipe.as_bytes())?;
         ar.append_path_with_name(&tmp,"image.tar")?;
         ar.into_inner()?.finish()?;
         Ok(())
@@ -334,10 +346,7 @@ fn import(file:PathBuf,alias:&str)->Result<(),Box<dyn Error>>{
     if exists(&format!("zsep-{alias}"))|config_path(&alias)?.exists(){
         return Err("That name is already taken.".into());
     }
-    let mount=Input::with_theme(&ColorfulTheme::default()).with_prompt("Mount path").default(std::env::current_dir()?.display().to_string()).validate_with(|s:&String|if expand_tilde(s).is_dir(){Ok(())}else{Err("Not a folder".to_string())}).interact_text()?;
-    let mount=fs::canonicalize(expand_tilde(&mount))?;
     let name=format!("zsep-{alias}");
-    let mount=format!("{}:/work:O",mount.display());
     let dec=zstd::stream::Decoder::new(fs::File::open(&file)?)?;
     let mut ar=tar::Archive::new(dec);
     let mut args:Vec<String>=Vec::new();
@@ -349,6 +358,12 @@ fn import(file:PathBuf,alias:&str)->Result<(),Box<dyn Error>>{
                 let mut text=String::new();
                 entry.read_to_string(&mut text)?;
                 args=text.lines().map(String::from).collect();
+                if let Some(i)=args.iter().position(|a|a=="-v"){
+                    let mount=Input::with_theme(&ColorfulTheme::default()).with_prompt("Mount path").default(std::env::current_dir()?.display().to_string()).validate_with(|s:&String|if expand_tilde(s).is_dir(){Ok(())}else{Err("Not a folder".to_string())}).interact_text()?;
+                    let mount=fs::canonicalize(expand_tilde(&mount))?;
+                    let flag=args[i+1].rsplit(':').next().unwrap_or("O").to_string();
+                    args[i+1]=format!("{}:/work:{flag}",mount.display());
+                }
             }
             "image.tar"=>{
                 let n=args.len();
@@ -364,20 +379,15 @@ fn import(file:PathBuf,alias:&str)->Result<(),Box<dyn Error>>{
                 if !out.status.success(){
                     return Err("Podman load failed".into());
                 }
-                let image=String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stdout=String::from_utf8_lossy(&out.stdout);
+                let image=stdout.lines().find_map(|l|l.split_once(": ").map(|(_,rest)|rest.trim().to_string())).unwrap_or_default();
                 if image.is_empty(){
                     return Err("Podman load did not report an image name.".into());
                 }
                 args[n-3]=image;
-                for i in 0..n-1{
-                    if args[i]=="name"{
-                        args[i+1]=name.clone();
-                    }
-                    else if args[i]=="-v"{
-                        args[i+1]=mount.clone();
-                    }
+                if let Some(i)=args.iter().position(|a|a=="--name"){
+                    args[i+1]=name.clone();
                 }
-                break;
             }
             _=>{}
         }
