@@ -13,7 +13,6 @@ use clap::{
 use std::{
     error::Error,
     process::{
-        self,
         Command,
         Stdio
     },
@@ -24,6 +23,26 @@ use std::{
         Read
     }
 };
+const COLUMNS:[(&str,usize,bool,fn(&Row)->&str);8]=[
+    ("name",16,false,|r|&r.name),
+    ("state",8,false,|r|&r.state),
+    ("cpu",7,false,|r|&r.cpu),
+    ("mem",22,false,|r|&r.mem),
+    ("memp",7,false,|r|&r.memp),
+    ("pids",16,false,|r|&r.pids),
+    ("status",16,false,|r|&r.status),
+    ("image",16,false,|r|&r.image),
+];
+struct Row{
+    name:String,
+    state:String,
+    cpu:String,
+    mem:String,
+    memp:String,
+    pids:String,
+    status:String,
+    image:String
+}
 #[derive(Parser)]
 #[command(name="zsep",version,about="Zac's Sandbox Enviroment Program")]
 struct Cli{
@@ -32,7 +51,9 @@ struct Cli{
 }
 #[derive(Subcommand)]
 enum Cmd{
-    Make,
+    Make{
+        name:String
+    },
     Start{name:String},
     Remove{
         name:String,
@@ -47,6 +68,10 @@ enum Cmd{
     Import{
         file:PathBuf,
         name:String
+    },
+    List{
+        #[arg(short,long,value_delimiter=',')]
+        output:Option<Vec<String>>
     }
 }
 fn parse_size(input:&str)->Result<u64,String>{
@@ -161,28 +186,28 @@ fn podman()->Result<Command,Box<dyn Error>>{
     cmd.arg("--root").arg(root);
     Ok(cmd)
 }
+
 fn main()->Result<(),Box<dyn Error>>{
     match Cli::parse().command{
-        Cmd::Make=>make(),
+        Cmd::Make{name}=>make(name),
         Cmd::Start{name}=>start(&name),
         Cmd::Remove{name,yes}=>remove(&name,yes),
         Cmd::Export{name,output}=>export(&name,output),
-        Cmd::Import{file,name}=>import(file,&name)
+        Cmd::Import{file,name}=>import(file,&name),
+        Cmd::List{output}=>list(output)
     }
 }
-fn make()->Result<(),Box<dyn Error>>{
+
+fn make(name:String)->Result<(),Box<dyn Error>>{
     let theme=ColorfulTheme::default();
-    let alias:String=Input::with_theme(&theme).with_prompt("Sandbox name").default(process::id().to_string()).validate_with(|s:&String|{
-        let s=s.trim();
-        if !valid_name(s){
-            return Err("Use letters, numbers, _, ., -, and start with a letter or number.".to_string());
-        }
-        let saved=config_path(s).map(|d|d.join(s).exists()).unwrap_or(false);
-        if exists(&format!("zsep-{s}"))||saved{
-            return Err("That name is already taken.".to_string());
-        }
-        Ok(())
-    }).interact_text()?;
+    let alias=name.trim().to_string();
+    if !valid_name(&alias){
+        return Err("Use letters, numbers, _, ., -, and start with a letter or number.".into());
+    }
+    let saved=config_path(&alias)?.exists();
+    if exists(&format!("zsep-{alias}"))||saved{
+        return Err("That name is already taken.".into());
+    }
     let mode=Confirm::with_theme(&theme).with_prompt("Enable mounting?").default(false).interact()?;
     let mount:Option<String>=if mode{
         let m=Input::with_theme(&theme).with_prompt("Mount path").default(std::env::current_dir()?.display().to_string()).validate_with(|s:&String|if expand_tilde(s).is_dir(){Ok(())}else{Err("Not a folder".to_string())}).interact_text()?;
@@ -402,5 +427,80 @@ fn import(file:PathBuf,alias:&str)->Result<(),Box<dyn Error>>{
     fs::create_dir_all(path.parent().ok_or("Bad path.")?)?;
     fs::write(&path,args.join("\n"))?;
     println!("Imported succesfully.");
+    Ok(())
+}
+fn list(output:Option<Vec<String>>)->Result<(),Box<dyn Error>>{
+    let wanted:Vec<String>=output.unwrap_or_else(||["name","state","cpu","mem","memp","pids","status","image"].iter().map(|s|s.to_string()).collect());
+    let mut cols=Vec::new();
+    for w in &wanted{
+        match COLUMNS.iter().find(|c|c.0==w.to_lowercase()){
+            Some(c)=>cols.push(c),
+            None=>{
+                let valid:Vec<&str>=COLUMNS.iter().map(|c|c.0).collect();
+                return Err(format!("Unknown column '{w}'. Choose from {}",valid.join(", ")).into());
+            }
+        }
+    }
+    let dir=zsep_dir()?.join("configs");
+    let mut names:Vec<String>=Vec::new();
+    if dir.exists(){
+        for e in fs::read_dir(&dir)?.filter_map(|e|e.ok()){
+            if e.path().is_dir(){
+                if let Ok(n)=e.file_name().into_string(){
+                    if valid_name(&n){
+                        names.push(n);
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    if names.is_empty(){
+        println!("No sandbox yet. Make one with 'zsep make'");
+        return Ok(());
+    }
+    let stats=podman()?.args(["stats","--no-stream","--format","{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}|{{.PIDs}}"]).output()?;
+    let stats=String::from_utf8_lossy(&stats.stdout).to_string();
+    let ps=podman()?.args(["ps","-a","--filter","name=zsep-","--format","{{.Names}}|{{.Status}}|{{.Image}}"]).output()?;
+    let ps=String::from_utf8_lossy(&ps.stdout).to_string();
+    let dash=||"-".to_string();
+    let mut rows=Vec::new();
+    for n in names{
+        let full=format!("zsep-{n}");
+        let p:Option<Vec<&str>>=ps.lines().find(|l|l.split('|').next()==Some(full.as_str())).map(|l|l.split('|').collect());
+        let status=p.as_ref().and_then(|p|p.get(1)).map(|s|s.to_string()).unwrap_or_else(||"No container.".to_string());
+        let image=p.as_ref().and_then(|p|p.get(2)).map(|s|s.replace("docker.io/library/","")).unwrap_or_else(dash);
+        let running=status.starts_with("Up");
+        let s:Option<Vec<&str>>=if running{
+            stats.lines().find(|l|l.split('|').next()==Some(full.as_str())).map(|l|l.split('|').collect())
+        }else{
+            None
+        };
+        let get=|i:usize|s.as_ref().and_then(|s|s.get(i)).map(|x|x.to_string()).unwrap_or_else(dash);
+        rows.push(Row{
+            state:if running{"running"}else if p.is_some(){"stopped"}else{"config"}.to_string(),
+            cpu:get(1),mem:get(2),memp:get(3),pids:get(4),
+            name:n,status,image
+        });
+    }
+    let headers:Vec<String>=cols.iter().map(|c|c.0.to_uppercase()).collect();
+    let widths:Vec<usize>=cols.iter().zip(&headers).map(|(c,h)|{
+        let longest=rows.iter().map(|r|(c.3)(r).chars().count()).max().unwrap_or(0);
+        longest.max(h.chars().count())
+    }).collect();
+    let fmt=|cells:Vec<&str>|->String{
+        let parts:Vec<String>=cells.iter().zip(cols.iter()).zip(&widths).map(|((v,c),w)|{
+            if c.2{
+                format!("{:>w$}",v,w=*w)
+            }else{
+                format!("{:<w$}",v,w=*w)
+            }
+        }).collect();
+        parts.join("  ").trim_end().to_string()
+    };
+    println!("{}",fmt(headers.iter().map(|h|h.as_str()).collect()));
+    for r in &rows{
+        println!("{}",fmt(cols.iter().map(|c|(c.3)(r)).collect()));
+    }
     Ok(())
 }
