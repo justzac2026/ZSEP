@@ -246,6 +246,7 @@ fn make(name:String)->Result<(),Box<dyn Error>>{
     let image=format!("docker.io/library/{img}");
     let mut args:Vec<&str>=vec![
         "run","-d","--name",&name,
+        "--hostname",&alias,
         "--memory",&fmtmb,
         "--memory-swap",&fmtsmb,
         "--pids-limit",pidslimit.trim(),
