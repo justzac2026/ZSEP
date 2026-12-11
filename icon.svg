@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+    <rect width="128" height="128" rx="20" fill="#1e1e2e"/>
+    <g fill="none" stroke="#89b4fa" stroke-width="4" stroke-linejoin="round">
+        <polygon points="64,12 109,38 109,90 64,116 19,90 19,38"/>
+        <polyline points="19,38 64,64 109,38"/>
+        <line x1="64" y1="64" x2="64" y2="116"/>
+    </g>
+    <g stroke="#1e1e2e" stroke-width="2" stroke-linejoin="round">
+        <polygon points="64,40 87,53 64,66 41,53" fill="#b4befe"/>
+        <polygon points="41,53 64,66 64,92 41,79" fill="#89b4fa"/>
+        <polygon points="87,53 64,66 64,92 87,79" fill="#74c7ec"/>
+    </g>
+    <g font-family="monospace" font-weight="bold" fill="#b4befe" font-size="16" text-anchor="middle" dominant-baseline="central">
+        <text transform="translate(52.5,75.5) skewY(30)">zs</text>
+        <text transform="translate(75.5,75.5) skewY(-30)">ep</text>
+    </g>
+</svg>    

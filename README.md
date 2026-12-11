@@ -1,6 +1,8 @@
 # ZSEP
 ## 1. Introduction
-ZSEP (Zac's Sandboxed Enviroment Program) is a simple program built on podman to run sandboxes. It supports 10+ Linux distributions like Ubuntu, Fedora and Arch Linux.
+![zsep logo](icon.svg)
+
+ZSEP (Zac's Sandboxed Enviroment Program) is a simple program built on Podman to run sandboxes. It supports 10+ Linux distributions like Ubuntu, Fedora and Arch Linux.
 ## 2. System Requirements
 - **OS**: Linux or WSL2
 - **Memory**: 100MB or above
@@ -16,7 +18,7 @@ Make sure you have installed Rust, and podman to complete the installation.
 Run the command `zsep --help`
 It will give you help for the commands.
 Once you have entered the console, run `/help` for a list of commands to use if you need to.
-## 4. Adding a user
+## 5. Adding a user
 Adding a user is complicated in docker images. Here is the script to add a user.
 **MAKE SURE YOU INSTALLED bash, sudo BEFORE CONTINUING.**
 Replace "user" in the first line with any username you want.
