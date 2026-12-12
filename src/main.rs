@@ -108,27 +108,41 @@ fn make(name:String)->Result<(),Box<dyn Error>>{
     let corelimit=std::thread::available_parallelism()?.get();
     let cores=Input::with_theme(&theme).with_prompt("CPU cores").default(corelimit.to_string()).validate_with(|s:&String|match s.trim().parse::<usize>(){Ok(n) if (1..=corelimit).contains(&n)=>Ok(()),_=>Err(format!("Enter a whole number from 1 to {corelimit}"))}).interact_text()?;
     let network=Confirm::with_theme(&theme).with_prompt("Allow network access?").default(true).interact()?;
-    let distros=["Alpine","AlmaLinux","Amazon Linux","Arch Linux","BusyBox","Debian","Fedora","Oracle Linux","Photon OS","Rocky Linux","Ubuntu"];
+    let distros=["Alpine","AlmaLinux","Amazon Linux","Arch Linux","BusyBox","Debian","Fedora","Oracle Linux","Photon OS","Rocky Linux","Ubuntu","Others..."];
     let distro=Select::with_theme(&theme).with_prompt("Linux Distribution").items(&distros).default(0).interact()?;
     let img=match distros[distro]{
-        "Alpine"=>"alpine:latest",
-        "AlmaLinux"=>"almalinux:latest",
-        "Amazon Linux"=>"amazonlinux:latest",
-        "Arch Linux"=>"archlinux:latest",
-        "BusyBox"=>"busybox:latest",
-        "Debian"=>"debian:stable",
-        "Fedora"=>"fedora:latest",
-        "Oracle Linux"=>"oraclelinux:latest",
-        "Photon OS"=>"photon:latest",
-        "Rocky Linux"=>"rockylinux:latest",
-        "Ubuntu"=>"ubuntu:latest",
+        "Alpine"=>"docker.io/libary/alpine:latest".to_string(),
+        "AlmaLinux"=>"docker.io/library/almalinux:latest".to_string(),
+        "Amazon Linux"=>"docker.io/library/amazonlinux:latest".to_string(),
+        "Arch Linux"=>"docker.io/library/archlinux:latest".to_string(),
+        "BusyBox"=>"docker.io/library/busybox:latest".to_string(),
+        "Debian"=>"docker.io/library/debian:stable".to_string(),
+        "Fedora"=>"docker.io/library/fedora:latest".to_string(),
+        "Oracle Linux"=>"docker.io/library/oraclelinux:latest".to_string(),
+        "Photon OS"=>"docker.io/library/photon:latest".to_string(),
+        "Rocky Linux"=>"docker.io/library/rockylinux:latest".to_string(),
+        "Ubuntu"=>"docker.io/library/ubuntu:latest".to_string(),
+        "Others..."=>{
+            let custom:String=Input::with_theme(&theme).with_prompt("Image link (input links you trust)").validate_with(|s:&String|{
+                let s=s.trim();
+                if s.is_empty()||s.contains(char::is_whitespace)||s.starts_with('-'){
+                    return Err("Enter an image link like docker.io/library/busybox:latest".to_string());
+                }
+                if podman().and_then(|mut c|Ok(c.args(["manifest","inspect",s]).output()?.status.success())).unwrap_or(false){
+                    Ok(())
+                }
+                else{
+                    Err("Image is unavailable.".to_string())   
+                }
+            }).interact_text()?;
+            custom.trim().to_string()
+        },
         _=>unreachable!("Menu items must have a value for img match arm... stupid developer")
     };
     let alias=alias.trim().to_string();
     let name=format!("zsep-{alias}");
     let fmtmb=format!("{membytes}b");
     let fmtsmb=format!("{swapmembytes}b");
-    let image=format!("docker.io/library/{img}");
     let mut args:Vec<&str>=vec![
         "run","-d","--name",&name,
         "--hostname",&alias,
@@ -143,7 +157,7 @@ fn make(name:String)->Result<(),Box<dyn Error>>{
     if !network{
         args.extend(["--network","none"]);
     }
-    args.extend([image.as_str(),"sleep","infinity"]);
+    args.extend([img.as_str(),"sleep","infinity"]);
     let ok=podman()?.args(&args).status()?.success();
     if !ok{
         return Err("Could not start the sandbox".into());
