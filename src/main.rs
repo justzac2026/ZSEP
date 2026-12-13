@@ -144,7 +144,7 @@ fn make(name:String)->Result<(),Box<dyn Error>>{
     let fmtmb=format!("{membytes}b");
     let fmtsmb=format!("{swapmembytes}b");
     let mut args:Vec<&str>=vec![
-        "run","-d","--name",&name,
+        "run","-d","--name","--init",&name,
         "--hostname",&alias,
         "--memory",&fmtmb,
         "--memory-swap",&fmtsmb,
