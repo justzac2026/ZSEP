@@ -111,7 +111,7 @@ fn make(name:String)->Result<(),Box<dyn Error>>{
     let distros=["Alpine","AlmaLinux","Amazon Linux","Arch Linux","BusyBox","Debian","Fedora","Oracle Linux","Photon OS","Rocky Linux","Ubuntu","Others..."];
     let distro=Select::with_theme(&theme).with_prompt("Linux Distribution").items(&distros).default(0).interact()?;
     let img=match distros[distro]{
-        "Alpine"=>"docker.io/libary/alpine:latest".to_string(),
+        "Alpine"=>"docker.io/library/alpine:latest".to_string(),
         "AlmaLinux"=>"docker.io/library/almalinux:latest".to_string(),
         "Amazon Linux"=>"docker.io/library/amazonlinux:latest".to_string(),
         "Arch Linux"=>"docker.io/library/archlinux:latest".to_string(),
@@ -144,7 +144,7 @@ fn make(name:String)->Result<(),Box<dyn Error>>{
     let fmtmb=format!("{membytes}b");
     let fmtsmb=format!("{swapmembytes}b");
     let mut args:Vec<&str>=vec![
-        "run","-d","--name","--init",&name,
+        "run","-d","--init","--name",&name,
         "--hostname",&alias,
         "--memory",&fmtmb,
         "--memory-swap",&fmtsmb,
